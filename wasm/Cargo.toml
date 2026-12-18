@@ -32,7 +32,7 @@ xtensa-lx7 = { path = "../xtensa-lx7" }
 # `wasm-jit` is on by default for web/direct builds and can be disabled (`--no-default-features`)
 # for static WebAssembly builds such as Apple App Store.
 default = ["cache-inline", "wasm-jit"]
-wasm-jit = ["dep:esp32sim-wasm-jit", "riscv-rv32/wasm-jit-host"]
+wasm-jit = ["dep:esp32sim-wasm-jit", "riscv-rv32/wasm-jit-host", "xtensa-lx7/wasm-jit-host"]
 # Qualification exports without enabling the JIT's additional internal assertions.
 psram-tests = []
 jit-tests = ["psram-tests", "wasm-jit", "xtensa-lx7/wasm-jit-tests"]

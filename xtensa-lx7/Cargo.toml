@@ -9,7 +9,10 @@ description = "Xtensa LX7 (ESP32-S3 configuration) instruction-level emulator co
 emu-core = { path = "../emu-core" }
 
 [features]
-wasm-jit-tests = []
-wasm-jit-profile = []
-wasm-cpu-profile = []
-wasm-cache-inline = []
+# The JIT's WebAssembly backend, for a page that provides `env.host_jit_compile` and
+# `env.host_jit_release` (`web/wasm/jit.mjs`). Disabled in static/App-Store builds.
+wasm-jit-host = []
+wasm-jit-tests = ["wasm-jit-host"]
+wasm-jit-profile = ["wasm-jit-host"]
+wasm-cpu-profile = ["wasm-jit-host"]
+wasm-cache-inline = ["wasm-jit-host"]

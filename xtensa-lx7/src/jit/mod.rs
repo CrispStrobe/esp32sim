@@ -651,7 +651,50 @@ mod native {
     pub const CODE_END: u32 = 0; pub const CODE_LEFT: u32 = 1; pub const CODE_TRAP: u32 = 2; pub const CODE_CUT: u32 = 3; pub const CODE_TRAP_PRE: u32 = 4;
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", not(feature = "wasm-jit-host")))]
+mod native {
+    use crate::block::BlockInsn;
+    use crate::bus::Bus;
+    use crate::state::Cpu;
+    use std::sync::atomic::{AtomicBool, AtomicU32};
+
+    pub const AVAILABLE: bool = false;
+    pub const NONE: u32 = u32::MAX;
+    pub const MAX_BLOCK_CODE: usize = 0;
+    pub static PRICED: AtomicBool = AtomicBool::new(false);
+    pub static FETCH_RING: AtomicBool = AtomicBool::new(false);
+    pub static CACHE_SET_MASK: AtomicU32 = AtomicU32::new(63);
+    pub static CACHE_PROBES: AtomicBool = AtomicBool::new(false);
+
+    pub struct CodeCache;
+    impl CodeCache {
+        pub fn new(_: usize) -> Option<CodeCache> { None }
+        pub fn remaining(&self) -> usize { 0 }
+        pub fn used(&self) -> usize { 0 }
+        pub fn reset(&mut self) {}
+    }
+    pub struct Helpers;
+    impl Helpers {
+        pub fn new<B: Bus>() -> Helpers { Helpers }
+        pub fn shared<B: Bus>() -> &'static Helpers { &Helpers }
+    }
+    pub fn compile(_: &mut CodeCache, _: &mut [BlockInsn], _: u32, _: bool) -> Option<u32> { None }
+    pub fn ready(_: &CodeCache, _: u32, _: u32) -> bool { false }
+    pub fn exact_rsr(_: u32) -> bool { false }
+    /// Static non-JIT WebAssembly build: never resumes compiled code.
+    ///
+    /// # Safety
+    /// Matches the `wasm-jit-host` signature; no compiled code is executed.
+    pub unsafe fn resume<B: Bus>(_: &CodeCache, _: &mut Cpu, _: &mut B, _: &Helpers, _: u32, _: Option<crate::bus::FastMem>) -> Option<u32> { None }
+    /// Static non-JIT WebAssembly build: never executes compiled code.
+    ///
+    /// # Safety
+    /// Matches the `wasm-jit-host` signature; no compiled code is executed.
+    pub unsafe fn run<B: Bus>(_: &CodeCache, _: u32, _: &mut Cpu, _: &mut B, _: &Helpers, _: u32, _: u32, _: Option<crate::bus::FastMem>) -> u32 { 0 }
+    pub const CODE_END: u32 = 0; pub const CODE_LEFT: u32 = 1; pub const CODE_TRAP: u32 = 2; pub const CODE_CUT: u32 = 3; pub const CODE_TRAP_PRE: u32 = 4;
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "wasm-jit-host"))]
 #[path = "wasm.rs"]
 mod native;
 
