@@ -470,4 +470,33 @@ mod tests {
         assert_eq!(bus.ble_pending_commands(), 0);
     }
 
+    #[test]
+    fn vhci_mode_2_and_3_enable_bredr_features_and_inquiry() {
+        for mode in [2u8, 3u8] {
+            let (mut bus, symbols) = fixture();
+            bus.ble.task_created = true;
+            bus.load_bytes(DRAM_LOW + 20, &[mode]).unwrap();
+            let mut cpu = caller(BASE, DRAM_LOW);
+            assert!(intercept(&mut cpu, &mut bus));
+            assert_eq!(cpu.get_ar(10), 0);
+            let mut cpu = caller(symbols["esp_bt_controller_enable"], u32::from(mode));
+            assert!(intercept(&mut cpu, &mut bus));
+            assert_eq!(cpu.get_ar(10), 0);
+
+            // READ_LOCAL_FEATURES (0x1003) -> SSP controller bit set
+            bus.ble.session.send(&[1, 0x03, 0x10, 0]);
+            let resp = bus.ble.session.pop_packet().unwrap();
+            assert_eq!(resp[1], 0x0e);
+            assert_ne!(resp[7 + 6] & 0x08, 0, "mode {mode} should advertise SSP");
+
+            // INQUIRY (0x0401) -> Command Status (0x0F) + Inquiry Complete (0x01)
+            bus.ble.session.send(&[1, 0x01, 0x04, 5, 0x33, 0x8b, 0x9e, 4, 0]);
+            let ev1 = bus.ble.session.pop_packet().unwrap();
+            let ev2 = bus.ble.session.pop_packet().unwrap();
+            assert_eq!(ev1[1], 0x0f);
+            assert_eq!(ev1[3], 0x00);
+            assert_eq!(ev2[1], 0x01);
+        }
+    }
+
 }

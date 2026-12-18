@@ -95,6 +95,9 @@ impl esp_soc::SocBus for SocBus {
     fn ble_att_claim(&mut self) { self.ble.session.claim_att() }
     fn ble_att_deliver(&mut self, deliver: &mut dyn FnMut(&esp_soc::ble::peer::AttEvent) -> bool) { self.ble.session.deliver_att(deliver) }
     fn ble_nearby(&mut self, list: Vec<esp_soc::ble::peer::Nearby>) -> Result<(), String> { self.ble.set_nearby(list, self.cycles, periph::CPU_HZ) }
+    fn set_bt_bridge(&mut self, enabled: bool) -> Result<(), String> { self.ble.set_bt_bridge(enabled) }
+    fn take_bt_frames(&mut self) -> Vec<Vec<u8>> { self.ble.take_bt_frames(self.cycles) }
+    fn inject_bt_frame(&mut self, frame: &[u8]) -> Result<(), String> { self.ble.inject_bt_frame(frame, self.cycles) }
     fn set_net_tap(&mut self, tap: esp_soc::netcap::NetTap) -> Result<(), String> {
         self.periph.wifi.link.set_tap(tap);
         Ok(())

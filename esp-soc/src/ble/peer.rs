@@ -573,6 +573,13 @@ impl Peer {
                     .into(),
                 ),
                 LinkEvent::Unsupported(op) => self.log.push(format!("unsupported HCI opcode=0x{op:04x}")),
+                LinkEvent::LeConnected { .. }
+                | LinkEvent::LeDisconnected { .. }
+                | LinkEvent::LeData { .. }
+                | LinkEvent::BredrInquiryStarted
+                | LinkEvent::BredrConnected { .. }
+                | LinkEvent::BredrDisconnected { .. }
+                | LinkEvent::BredrAcl { .. } => {}
             }
             self.run_commands();
         }
@@ -792,6 +799,7 @@ impl Peer {
 pub struct Session {
     pub controller: Box<dyn HciController>,
     pub peer: Peer,
+    pub bridge: crate::ble::bridge::BtBridge,
     cycles: u64,
 }
 impl Default for Session {
@@ -801,7 +809,29 @@ impl Default for Session {
     }
 }
 impl Session {
-    pub fn new(controller: Box<dyn HciController>, link: Link) -> Self { Self { controller, peer: Peer::new(link), cycles: 0 } }
+    pub fn new(controller: Box<dyn HciController>, link: Link) -> Self {
+        Self { controller, peer: Peer::new(link), bridge: crate::ble::bridge::BtBridge::default(), cycles: 0 }
+    }
+    /// Configure the active Bluetooth controller mode (1 = BLE, 2 = BR/EDR, 3 = BTDM).
+    pub fn set_mode(&mut self, mode: u32) {
+        self.controller.set_mode(mode);
+    }
+    /// Enable or disable raw binary link bridging (`air.js`), bypassing the built-in virtual peer.
+    pub fn set_bt_bridge(&mut self, enabled: bool) {
+        self.bridge.set_enabled(enabled);
+    }
+    /// Drain queued outbound binary bridge frames (`controller -> air.js`).
+    pub fn take_bt_frames(&mut self) -> Vec<Vec<u8>> {
+        self.advance_to(self.cycles);
+        self.bridge.take_frames()
+    }
+    /// Inject a host binary bridge frame (`air.js -> controller`) and advance the controller.
+    pub fn inject_bt_frame(&mut self, frame: &[u8]) -> Result<(), String> {
+        let action = crate::ble::bridge::decode_action(frame)?;
+        self.peer.link.borrow_mut().to_controller.push_back(action);
+        self.advance_to(self.cycles);
+        Ok(())
+    }
     /// A guest reset (a reboot, or the controller's deinit): the controller and the peer start
     /// over. A link it ends ends as any other (`Peer::link_ended`): a `disconnected` line, and
     /// for a raw session `AttEvent::Disconnected` after the events its host has not taken. Those
@@ -811,6 +841,9 @@ impl Session {
         let up = self.peer.connected;
         self.peer.link_ended(up);
         self.controller.reset();
+        if self.bridge.enabled {
+            self.bridge.push_event(&LinkEvent::Reset);
+        }
         let link = self.peer.link.clone();
         let old = std::mem::replace(&mut self.peer, Peer::new(link));
         self.peer.nearby = old.nearby;
@@ -824,7 +857,13 @@ impl Session {
         self.cycles = cycles;
         for _ in 0..64 {
             self.controller.advance_to(cycles);
-            self.peer.poll();
+            if self.bridge.enabled {
+                while let Some(event) = self.peer.link.borrow_mut().to_peer.pop_front() {
+                    self.bridge.push_event(&event);
+                }
+            } else {
+                self.peer.poll();
+            }
             if self.peer.link.borrow().to_controller.is_empty() { break; }
         }
     }

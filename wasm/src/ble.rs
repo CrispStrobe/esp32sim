@@ -139,3 +139,70 @@ pub unsafe extern "C" fn esp32sim_ble_nearby(e: *mut Emu, ptr: *const u8, len: u
         Err(reason) => { log(&format!("[emu] ble nearby: {reason}")); 1 }
     }
 }
+
+/// Enable (nonzero) or disable (zero) raw binary Bluetooth link bridging (`air.js`),
+/// mirroring `esp32sim_ethernet_relay`. Requires `esp32sim_ble_virtual`. Returns 0 on success,
+/// 1 on error.
+///
+/// # Safety
+/// `e` must be a live emulator with exclusive access for this call.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_bt_bridge_enable(e: *mut Emu, enabled: u32) -> u32 {
+    let e = unsafe { &mut *e };
+    match e.m.bus().set_bt_bridge(enabled != 0) {
+        Ok(()) => 0,
+        Err(reason) => { log(&format!("[emu] bt bridge: {reason}")); 1 }
+    }
+}
+
+/// Drain outbound binary Bluetooth bridge frames (`controller -> air.js`) and return their count.
+/// Replaces the previous drained batch. Inspect each frame via `esp32sim_bt_ptr` and
+/// `esp32sim_bt_len`.
+///
+/// # Safety
+/// `e` must be a live emulator with exclusive access for this call.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_bt_take(e: *mut Emu) -> usize {
+    let e = unsafe { &mut *e };
+    e.bt_out = e.m.bus().take_bt_frames();
+    e.bt_out.len()
+}
+
+/// Frame bytes from the last `esp32sim_bt_take`, valid until the next take or emulator deletion.
+/// Returns null for an out-of-range index.
+///
+/// # Safety
+/// `e` must be live and readable for this call. The returned bytes must not be modified.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_bt_ptr(e: *const Emu, index: usize) -> *const u8 {
+    unsafe { &*e }
+        .bt_out
+        .get(index)
+        .map_or(std::ptr::null(), |f| f.as_ptr())
+}
+
+/// Length of a drained Bluetooth bridge frame, or zero for an out-of-range index.
+///
+/// # Safety
+/// `e` must be live and readable for this call.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_bt_len(e: *const Emu, index: usize) -> usize {
+    unsafe { &*e }.bt_out.get(index).map_or(0, Vec::len)
+}
+
+/// Inject one binary Bluetooth bridge frame (`air.js -> controller`). Returns 0 on success,
+/// 1 on rejection (malformed frame, null pointer, or virtual BT controller not enabled).
+///
+/// # Safety
+/// `e` must be live and exclusively accessible; `ptr` must be readable for `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_bt_inject(e: *mut Emu, ptr: *const u8, len: usize) -> u32 {
+    if len == 0 || ptr.is_null() {
+        return 1;
+    }
+    let e = unsafe { &mut *e };
+    match e.m.bus().inject_bt_frame(unsafe { super::bytes(ptr, len) }) {
+        Ok(()) => 0,
+        Err(reason) => { log(&format!("[emu] bt inject: {reason}")); 1 }
+    }
+}
