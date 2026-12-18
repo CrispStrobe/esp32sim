@@ -121,3 +121,61 @@ jobs:
         run: cargo test --release -p xtensa-lx7 -p emu-core -p riscv-rv32
       - name: Golden outputs with the native JIT
         run: ESP32SIM_ROM_DIR=$PWD/roms cargo test --release -p esp32sim --test goldens -- --include-ignored --skip external_
+  # App-Store-safe static WebAssembly build (zero JIT / zero `wasm-jit` / no dynamic codegen).
+  wasm-no-jit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Workspace check (--no-default-features)
+        run: cargo check --workspace --no-default-features
+      - name: Workspace tests (default features)
+        run: cargo test --workspace
+      - name: Non-JIT WASM & SoC tests (--no-default-features)
+        run: cargo test -p esp32sim-wasm -p esp-soc --no-default-features
+      - name: Clippy (static non-JIT WASM target)
+        run: cargo clippy --release --target wasm32-unknown-unknown -p esp32sim-wasm --no-default-features -- -D warnings
+      - name: Build static non-JIT WASM release artifact
+        run: |
+          . ./tools/wasm-rustflags.sh
+          cargo build --release --target wasm32-unknown-unknown -p esp32sim-wasm --no-default-features
+          ls -lh target/wasm32-unknown-unknown/release/esp32sim_wasm.wasm
+      - name: Verify zero JIT imports and BT/BwBoard ABI exports
+        run: |
+          node -e '
+            const fs = require("fs");
+            const mod = new WebAssembly.Module(fs.readFileSync("target/wasm32-unknown-unknown/release/esp32sim_wasm.wasm"));
+            const imports = WebAssembly.Module.imports(mod);
+            const exports = WebAssembly.Module.exports(mod).map(e => e.name);
+            const jitImports = imports.filter(i => /jit/i.test(i.name) || /jit/i.test(i.module));
+            if (jitImports.length) {
+              console.error("Unexpected JIT imports in --no-default-features build:", jitImports);
+              process.exit(1);
+            }
+            const required = [
+              "esp32sim_bt_bridge_enable", "esp32sim_bt_take", "esp32sim_bt_ptr", "esp32sim_bt_len", "esp32sim_bt_inject",
+              "esp32sim_bw_board_enable", "esp32sim_bw_gpio_set", "esp32sim_bw_gpio_take", "esp32sim_bw_gpio_ptr",
+              "esp32sim_bw_rmt_take", "esp32sim_bw_rmt_ptr", "esp32sim_bw_uart_rx", "esp32sim_bw_uart_tx_take",
+              "esp32sim_bw_uart_tx_ptr", "esp32sim_bw_spi_take", "esp32sim_bw_spi_ptr", "esp32sim_bw_spi_rx",
+              "esp32sim_bw_adc_set"
+            ];
+            for (const name of required) {
+              if (!exports.includes(name)) {
+                console.error("Missing required ABI export:", name);
+                process.exit(1);
+              }
+            }
+            console.log("Verified: zero JIT imports (" + imports.map(i => i.module + "." + i.name).join(", ") + ") and all " + required.length + " BT/BwBoard exports present.");
+          '
+      - name: Upload static non-JIT WASM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: esp32sim-wasm-no-jit
+          path: target/wasm32-unknown-unknown/release/esp32sim_wasm.wasm
+          if-no-files-found: error

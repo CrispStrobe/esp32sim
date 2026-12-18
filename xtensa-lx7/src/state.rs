@@ -157,6 +157,7 @@ pub struct Cpu {
     pub jit_trap: Option<crate::exec::Trap>,
     /// A helper ran in this CPU's current WASM wrapper call, requiring redispatch.
     #[cfg(target_arch = "wasm32")]
+    #[cfg_attr(not(feature = "wasm-jit-host"), allow(dead_code))]
     pub(crate) jit_helped: bool,
     /// EX138: cycles beyond one per instruction that priced control flow has accrued since the
     /// machine last collected them; charged only while `price_control` is set.

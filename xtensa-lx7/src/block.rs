@@ -37,7 +37,7 @@ pub struct BlockInsn { pub insn: Insn, pub max_ar: u8, /// EX141: a static trans
  pub off: u32 }
 
 // `chain` and `bridge` are read only by the WASM run wrapper (`chain_target`, `bridge_target`).
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[cfg_attr(not(all(target_arch = "wasm32", feature = "wasm-jit-host")), allow(dead_code))]
 #[derive(Clone, Copy)]
 struct Entry { pc: u32, start: u32, n: u16, /// EX168 s6: the first instruction needs no exact block-boundary state (fits the padding)
  chain: bool, /** EX171 bridge class of a block without code (0: never) */ #[cfg(target_arch = "wasm32")] bridge: u8, vidx: [u32; 2], ver: [u32; 2], code: u32 }
@@ -181,6 +181,7 @@ impl BlockCache {
     /// EX153: a valid decoded entry with compiled code at `pc` whose first instruction needs no
     /// exact block-boundary state.
     #[cfg(target_arch = "wasm32")]
+    #[cfg_attr(not(feature = "wasm-jit-host"), allow(dead_code))]
     #[inline(always)]
     pub(crate) fn chain_target(&self, pc: u32, pv: &[u32]) -> Option<(u32, u32)> {
         let ei = Self::index(pc);
@@ -191,6 +192,7 @@ impl BlockCache {
     /// EX171: a valid decoded block at `pc` that has no code, consists only of instructions of class
     /// 1..=`BRIDGE_CLASS` and fits in `room`: (arena start, length).
     #[cfg(target_arch = "wasm32")]
+    #[cfg_attr(not(feature = "wasm-jit-host"), allow(dead_code))]
     #[inline(always)]
     pub(crate) fn bridge_target(&self, pc: u32, pv: &[u32], room: u32) -> Option<(u32, u32)> {
         let e = &self.entries[Self::index(pc)];
@@ -262,6 +264,7 @@ pub(crate) const BRIDGE_INTERP: bool = true;
 /// exactly like a compiled END exit with no helper. Returns the wrapper result (retired count,
 /// exit code); a trap leaves through the wrapper's own trap exits.
 #[cfg(target_arch = "wasm32")]
+#[cfg_attr(not(feature = "wasm-jit-host"), allow(dead_code))]
 pub(crate) fn bridge<B: Bus>(cpu: &mut Cpu, bus: &mut B, start: u32, n: u32) -> u32 {
     let mut done = 0u32;
     while done < n {
