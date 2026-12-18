@@ -172,6 +172,26 @@ impl Ble {
         Ok(())
     }
 
+    /// Enable or disable raw binary BT link bridging (`air.js`).
+    pub fn set_bt_bridge(&mut self, enabled: bool) -> Result<(), String> {
+        if self.hooks.is_empty() { return Err("BLE requires --ble and the application ELF".into()); }
+        self.session.set_bt_bridge(enabled);
+        Ok(())
+    }
+
+    /// Drain outbound binary BT bridge frames (`controller -> air.js`).
+    pub fn take_bt_frames(&mut self, cycles: u64) -> Vec<Vec<u8>> {
+        self.session.advance_to(cycles);
+        self.session.take_bt_frames()
+    }
+
+    /// Inject an inbound binary BT bridge frame (`air.js -> controller`).
+    pub fn inject_bt_frame(&mut self, frame: &[u8], cycles: u64) -> Result<(), String> {
+        if self.hooks.is_empty() { return Err("BLE requires --ble and the application ELF".into()); }
+        self.session.advance_to(cycles);
+        self.session.inject_bt_frame(frame)
+    }
+
     fn log(&mut self, cycles: u64, hz: u64) {
         for line in self.session.drain_log() { self.lines.note(format!("t={:.6}s {line}", cycles as f64 / hz as f64)); }
     }
@@ -269,10 +289,7 @@ pub fn intercept<C: Core, B: VhciBus>(cpu: &mut C, bus: &mut B, redirect: impl F
                 // (IDF v5.3.6 components/bt/controller/esp32/bt.c:1918; esp32c3/bt.c:2073 likewise)
                 result = INVALID_ARG;
             } else {
-                // BR/EDR only, so nothing the firmware does reaches this controller: say why
-                if arg == 2 {
-                    bus.ble().lines.note("the virtual controller is LE-only: enabled in mode 2 (BR/EDR), its commands get Unknown HCI Command".into());
-                }
+                bus.ble().session.set_mode(arg);
                 bus.ble().status = 2;
             }
         }

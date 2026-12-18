@@ -186,6 +186,22 @@ impl MachineKind {
         match self { Self::S3(m) => Some(m), _ => None }
     }
 
+    /// Replace the active machine's board model and reconnect board devices.
+    pub fn set_board(&mut self, board: esp_soc::Board) {
+        match self {
+            Self::S3(m) => { m.bus.board = board; m.bus.attach_board_devices(); }
+            Self::C3(m) => { m.bus.board = board; m.bus.attach_board_devices(); }
+            Self::C5(m) => { m.bus.board = board; m.bus.attach_board_devices(); }
+            Self::C6(m) => { m.bus.board = board; m.bus.attach_board_devices(); }
+            Self::Esp32(m) => { m.bus.board = board; m.bus.attach_board_devices(); }
+            Self::P4(m) => { m.bus.board = board; m.bus.attach_board_devices(); }
+            Self::P4Rev3(m) => { m.bus.board = board; m.bus.attach_board_devices(); }
+            Self::P4C6(m) => { m.p4.bus.board = board; m.p4.bus.attach_board_devices(); }
+            Self::P4Rev3C6(m) => { m.p4.bus.board = board; m.p4.bus.attach_board_devices(); }
+            Self::S31(m) => { m.bus.board = board; m.bus.attach_board_devices(); }
+        }
+    }
+
     /// Instructions retired by compiled blocks on the Xtensa chips; `None` where no core counts them.
     pub fn xtensa_jit_instructions(&self) -> Option<u64> {
         match self {

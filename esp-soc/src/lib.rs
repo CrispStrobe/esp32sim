@@ -5,6 +5,7 @@
 //! the chip-neutral models a board is built from.
 pub mod ble;
 pub mod board;
+pub mod bw_board;
 pub mod camera;
 mod console;
 pub mod debug;

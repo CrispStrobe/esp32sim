@@ -141,6 +141,12 @@ pub trait SocBus: Bus {
     fn ble_att_deliver(&mut self, _deliver: &mut dyn FnMut(&crate::ble::peer::AttEvent) -> bool) {}
     /// The Bluetooth devices around the station (`--ble-nearby`) the virtual controller's scans report.
     fn ble_nearby(&mut self, _list: Vec<crate::ble::peer::Nearby>) -> Result<(), String> { Err("BLE is not enabled".into()) }
+    /// Enable or disable raw binary Bluetooth link bridging (`air.js`), bypassing the built-in virtual peer.
+    fn set_bt_bridge(&mut self, _enabled: bool) -> Result<(), String> { Err("BLE is not enabled".into()) }
+    /// Drain outbound binary Bluetooth bridge frames (`controller -> host`).
+    fn take_bt_frames(&mut self) -> Vec<Vec<u8>> { Vec::new() }
+    /// Inject an inbound binary Bluetooth bridge frame (`host -> controller`).
+    fn inject_bt_frame(&mut self, _frame: &[u8]) -> Result<(), String> { Err("BLE is not enabled".into()) }
     /// Put a virtual access point (`--wifi`) and the network behind it, with `nat` to the host if
     /// given, on the air the chip's WiFi MAC hears, logging as the bus's debug flags say. They
     /// survive a guest reboot. A second call replaces them and restarts the link's queues, pacing

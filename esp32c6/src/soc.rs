@@ -57,6 +57,20 @@ impl esp_soc::SocBus for SocBus {
     fn ble_att_claim(&mut self) { self.ble.session.claim_att() }
     fn ble_att_deliver(&mut self, deliver: &mut dyn FnMut(&esp_soc::ble::peer::AttEvent) -> bool) { self.ble.session.deliver_att(deliver) }
     fn ble_nearby(&mut self, list: Vec<esp_soc::ble::peer::Nearby>) -> Result<(), String> { self.ble.set_nearby(list, self.cycles) }
+    fn set_bt_bridge(&mut self, enabled: bool) -> Result<(), String> {
+        if self.ble.hooks.is_empty() { return Err("BLE requires --ble and the application ELF".into()); }
+        self.ble.session.set_bt_bridge(enabled);
+        Ok(())
+    }
+    fn take_bt_frames(&mut self) -> Vec<Vec<u8>> {
+        self.ble.session.advance_to(self.cycles);
+        self.ble.session.take_bt_frames()
+    }
+    fn inject_bt_frame(&mut self, frame: &[u8]) -> Result<(), String> {
+        if self.ble.hooks.is_empty() { return Err("BLE requires --ble and the application ELF".into()); }
+        self.ble.session.advance_to(self.cycles);
+        self.ble.session.inject_bt_frame(frame)
+    }
     fn set_net_tap(&mut self, tap: esp_soc::netcap::NetTap) -> Result<(), String> {
         self.periph.wifi_mac.link.set_tap(tap);
         Ok(())

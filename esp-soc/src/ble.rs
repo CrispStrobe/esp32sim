@@ -1,4 +1,6 @@
-//! A packet-level BLE controller and one virtual peer, independent of the guest CPU.
+//! A packet-level BLE & Classic Bluetooth (BR/EDR) controller and virtual peer, independent of the guest CPU.
+pub mod bredr;
+pub mod bridge;
 mod opcodes;
 pub mod log;
 pub mod peer;
@@ -21,6 +23,8 @@ pub trait HciController {
     fn reset(&mut self);
     fn advance_to(&mut self, cycles: u64);
     fn next_deadline(&self) -> Option<u64>;
+    /// Configure the active controller mode (1 = BLE, 2 = BR/EDR, 3 = BTDM).
+    fn set_mode(&mut self, _mode: u32) {}
 }
 
 /// Put back the flash bytes a controller adapter patched (VHCI on classic/S3/C3, NimBLE and VHCI on
@@ -75,6 +79,20 @@ pub enum LinkEvent {
     Data(u16, Vec<u8>),
     Invalid(LinkError),
     Unsupported(u16),
+    /// Multi-peer LE connection established on `handle` (`0x0001..=0x0004`).
+    LeConnected { handle: u16, addr: [u8; 6], addr_type: u8, guest_central: bool },
+    /// Multi-peer LE connection terminated on `handle`.
+    LeDisconnected { handle: u16, reason: u8 },
+    /// Multi-peer LE L2CAP PDU sent by the guest on `handle`.
+    LeData { handle: u16, cid: u16, pdu: Vec<u8> },
+    /// Classic BT (BR/EDR) inquiry started by the guest.
+    BredrInquiryStarted,
+    /// Classic BT (BR/EDR) ACL connection established on `handle` (`0x0080..=0x0083`).
+    BredrConnected { handle: u16, addr: [u8; 6], initiator: bool },
+    /// Classic BT (BR/EDR) ACL connection terminated on `handle`.
+    BredrDisconnected { handle: u16, reason: u8 },
+    /// Classic BT (BR/EDR) L2CAP PDU sent by the guest on `handle` (SDP/RFCOMM).
+    BredrAcl { handle: u16, cid: u16, pdu: Vec<u8> },
 }
 pub enum LinkError {
     H4,
@@ -91,36 +109,67 @@ pub enum LinkAction {
     /// A device around the station (`peer::Nearby`) in the guest's scan: an LE Advertising Report,
     /// scannable and not connectable.
     Report { addr: [u8; 6], addr_type: u8, data: Vec<u8>, scan_response: Vec<u8>, rssi: i8, active: bool },
+    /// Connectable undirected LE Advertising Report (`ADV_IND`, event_type `0x00`), plus `SCAN_RSP`
+    /// (`0x04`) when `active` is set.
+    ReportConnectable { addr: [u8; 6], addr_type: u8, data: Vec<u8>, scan_response: Vec<u8>, rssi: i8, active: bool },
+    /// External central connects to the advertising guest with an arbitrary peer address.
+    LeConnect { addr: [u8; 6], addr_type: u8 },
+    /// External peer disconnects a specific LE connection handle.
+    LeDisconnect { handle: u16, reason: u8 },
+    /// External peer sends an L2CAP PDU on a specific LE connection handle.
+    LeData { handle: u16, cid: u16, pdu: Vec<u8> },
+    /// Register or update a Classic BT (BR/EDR) device visible to inquiry and remote name requests.
+    BredrDeviceAdd(bredr::BredrDevice),
+    /// Clear all registered Classic BT (BR/EDR) inquiry devices.
+    BredrDevicesClear,
+    /// External Classic BT peer initiates an incoming connection request to the guest.
+    BredrConnectRequest { addr: [u8; 6], cod: [u8; 3] },
+    /// External Classic BT peer disconnects a BR/EDR handle.
+    BredrDisconnect { handle: u16, reason: u8 },
+    /// External Classic BT peer sends an L2CAP PDU on a BR/EDR handle (`0x0080..=0x0083`).
+    BredrAcl { handle: u16, cid: u16, pdu: Vec<u8> },
 }
 
 const HANDLE: u16 = 1;
+/// Maximum concurrent LE connection handles (`0x0001..=0x0004`).
+pub const LE_HANDLE_MAX: usize = 4;
 /// The ACL data length and buffer count of LE Read Buffer Size.
-const ACL_DATA_MAX: usize = 0xfb;
+pub(crate) const ACL_DATA_MAX: usize = 0xfb;
 const ADDRESS: [u8; 6] = [1, 0, 0, 0x49, 0x53, 2];
 const PEER: [u8; 6] = [2, 0, 0, 0x49, 0x53, 2];
 /// What an ESP32-S3's controller answers to LE Read Resolving List Size.
 const RESOLVING_LIST_SIZE: usize = 10;
 
-fn word(b: &[u8]) -> u16 { u16::from_le_bytes([b[0], b[1]]) }
-/// No RF, encryption sessions or pairing. One ACL link is enough for the Arduino examples.
-/// `send` and `pop_packet` exchange complete H4 packets including the packet-type byte.
+pub(crate) fn word(b: &[u8]) -> u16 { u16::from_le_bytes([b[0], b[1]]) }
+
+struct LeLink {
+    handle: u16,
+    addr: [u8; 6],
+    addr_type: u8,
+    fragments: Vec<u8>,
+    /// ACL packets the guest sent whose buffer credit waits for the peer (`LinkQueues::peer_busy`).
+    withheld: u16,
+}
+
+/// Packet-level BLE (up to 4 concurrent LE links) and Classic Bluetooth (BR/EDR, up to 4 links)
+/// controller. `send` and `pop_packet` exchange complete H4 packets including the packet-type byte.
 pub struct Controller {
     packets: VecDeque<Vec<u8>>,
     link: Link,
     cycles: u64,
+    /// Active controller mode: 1 = BLE (default), 2 = BR/EDR, 3 = BTDM.
+    mode: u32,
     advertising: bool,
     adv: Vec<u8>,
     scan_response: Vec<u8>,
-    connected: bool,
+    le_links: Vec<LeLink>,
     active_scan: bool,
-    fragments: Vec<u8>,
-    /// ACL packets the guest sent whose buffer credit waits for the peer (`LinkQueues::peer_busy`).
-    withheld: u16,
     random: u64,
     local_name: [u8; 248],
     default_link_policy: u16,
     /// LL Privacy's resolving list: the peers' identity addresses (type, address in HCI order).
     resolving: Vec<(u8, [u8; 6])>,
+    bredr: bredr::BredrController,
 }
 
 impl Default for Controller { fn default() -> Self { Self::new(Link::default()) } }
@@ -130,17 +179,17 @@ impl Controller {
             packets: VecDeque::new(),
             link,
             cycles: 0,
+            mode: 1,
             advertising: false,
             adv: Vec::new(),
             scan_response: Vec::new(),
-            connected: false,
+            le_links: Vec::new(),
             active_scan: false,
-            fragments: Vec::new(),
-            withheld: 0,
             random: 0x3253_5045_424c_4531,
             local_name: [0; 248],
             default_link_policy: 0,
             resolving: Vec::new(),
+            bredr: bredr::BredrController::default(),
         }
     }
     pub fn pop_packet(&mut self) -> Option<Vec<u8>> {
@@ -163,7 +212,10 @@ impl Controller {
         self.event(0x0e, &p);
     }
     fn status(&mut self, op: u16, status: u8) { self.event(0x0f, &[status, 1, op as u8, (op >> 8) as u8]); }
-    fn l2cap(&mut self, cid: u16, pdu: &[u8]) {
+    fn l2cap_on(&mut self, handle: u16, cid: u16, pdu: &[u8]) {
+        if !self.le_links.iter().any(|l| l.handle == handle) {
+            return;
+        }
         let mut data = Vec::with_capacity(pdu.len() + 4);
         data.extend_from_slice(&(pdu.len() as u16).to_le_bytes());
         data.extend_from_slice(&cid.to_le_bytes());
@@ -171,31 +223,53 @@ impl Controller {
         // HCI ACL fragmentation (Core 5.4 Vol 4 Part E 5.4.2): the first fragment PB=2, the rest
         // PB=1, each within the ACL data length LE Read Buffer Size reports.
         for (i, part) in data.chunks(ACL_DATA_MAX).enumerate() {
-            let mut p = vec![2, HANDLE as u8, if i == 0 { 0x20 } else { 0x10 }];
+            let mut p = vec![2, handle as u8, ((handle >> 8) as u8 & 0x0f) | if i == 0 { 0x20 } else { 0x10 }];
             p.extend_from_slice(&(part.len() as u16).to_le_bytes());
             p.extend_from_slice(part);
             self.packets.push_back(p);
             self.link.borrow_mut().guest_unread += 1;
         }
     }
-    fn completed(&mut self, count: u16) { self.event(0x13, &[1, HANDLE as u8, 0, count as u8, (count >> 8) as u8]); }
-    fn disconnected(&mut self, reason: u8) {
-        self.event(5, &[0, HANDLE as u8, 0, reason]);
-        self.connected = false;
-        self.fragments.clear();
+    fn completed_on(&mut self, handle: u16, count: u16) {
+        self.event(0x13, &[1, handle as u8, (handle >> 8) as u8, count as u8, (count >> 8) as u8]);
+    }
+    fn alloc_le_handle(&self) -> Option<u16> {
+        (HANDLE..HANDLE + LE_HANDLE_MAX as u16).find(|&h| !self.le_links.iter().any(|l| l.handle == h))
+    }
+    fn disconnected_le(&mut self, handle: u16, reason: u8) {
+        let Some(pos) = self.le_links.iter().position(|l| l.handle == handle) else {
+            return;
+        };
         // After Disconnection Complete the host counts the link's unacknowledged packets as flushed
         // (Vol 4 Part E 4.3); a later credit for them would overcount its buffers.
-        self.withheld = 0;
-        self.emit(LinkEvent::Disconnected);
+        self.le_links.remove(pos);
+        self.event(5, &[0, handle as u8, (handle >> 8) as u8, reason]);
+        self.emit(LinkEvent::LeDisconnected { handle, reason });
+        if handle == HANDLE {
+            self.emit(LinkEvent::Disconnected);
+        }
     }
-    fn connect(&mut self, guest_central: bool) {
-        self.connected = true;
-        self.advertising = false;
-        let mut e = vec![1, 0, HANDLE as u8, 0, if guest_central { 0 } else { 1 }, 0];
-        e.extend_from_slice(&PEER);
+    fn connect_le(&mut self, addr: [u8; 6], addr_type: u8, guest_central: bool) -> Option<u16> {
+        let handle = self.alloc_le_handle()?;
+        self.le_links.push(LeLink {
+            handle,
+            addr,
+            addr_type,
+            fragments: Vec::new(),
+            withheld: 0,
+        });
+        if !guest_central {
+            self.advertising = false;
+        }
+        let mut e = vec![1, 0, handle as u8, (handle >> 8) as u8, if guest_central { 0 } else { 1 }, addr_type];
+        e.extend_from_slice(&addr);
         e.extend_from_slice(&[24, 0, 0, 0, 0xf4, 1, 0]);
         self.event(0x3e, &e);
-        self.emit(LinkEvent::Connected(guest_central));
+        self.emit(LinkEvent::LeConnected { handle, addr, addr_type, guest_central });
+        if handle == HANDLE {
+            self.emit(LinkEvent::Connected(guest_central));
+        }
+        Some(handle)
     }
     fn advertisement(&mut self) { self.emit(LinkEvent::Advertising(self.adv.clone(), self.scan_response.clone())); }
     pub fn send(&mut self, packet: &[u8]) {
@@ -213,6 +287,7 @@ impl Controller {
         }
     }
     fn hci(&mut self, op: u16, p: &[u8]) {
+        let bredr_enabled = self.mode == 2 || self.mode == 3;
         let expected = match op {
             RESET
             | READ_LOCAL_NAME
@@ -269,19 +344,29 @@ impl Controller {
             WRITE_LOCAL_NAME => Some(248),
             ESP_SET_ADV_REPORT_FLOW_CONTROL | LE_SET_HOST_CHANNEL_CLASSIFICATION => Some(5),
             HOST_COMPLETED_PACKETS => p.first().map(|n| 1 + 4 * *n as usize),
+            _ if bredr_enabled => bredr::expected_len(op),
             _ => None,
         };
         if expected.is_some_and(|n| n != p.len()) || (op == HOST_COMPLETED_PACKETS && p.is_empty()) {
             self.complete(op, &[0x12]);
             return;
         }
+        if bredr_enabled {
+            let mut events = VecDeque::new();
+            let handled = self.bredr.handle_command(op, p, &mut self.packets, &mut events);
+            for ev in events {
+                self.emit(ev);
+            }
+            if handled {
+                return;
+            }
+        }
         match op {
             RESET => {
                 self.advertising = false;
-                self.connected = false;
+                self.le_links.clear();
+                self.bredr.reset();
                 self.emit(LinkEvent::Reset);
-                self.fragments.clear();
-                self.withheld = 0;
                 self.adv.clear();
                 self.scan_response.clear();
                 self.active_scan = false;
@@ -329,20 +414,21 @@ impl Controller {
                     (35, 0x07),
                     (39, 0x04),
                 ] { commands[octet + 1] = bits; }
+                bredr::apply_local_commands(self.mode, &mut commands);
                 self.complete(op, &commands);
             }
-            READ_LOCAL_FEATURES => self.complete(op, &[0, 0, 0, 0, 0, 0x40, 0, 0, 0x80]),
+            READ_LOCAL_FEATURES => {
+                let mut out = vec![0];
+                out.extend_from_slice(&bredr::local_features(self.mode));
+                self.complete(op, &out);
+            }
             READ_LOCAL_EXTENDED_FEATURES => {
-                if p[0] > 1 {
+                let Some(features) = bredr::local_extended_features(self.mode, p[0]) else {
                     self.complete(op, &[0x12]);
                     return;
-                }
+                };
                 let mut out = vec![0, p[0], 1];
-                out.extend_from_slice(if p[0] == 0 {
-                    &[0, 0, 0, 0, 0x40, 0, 0, 0x80]
-                } else {
-                    &[2, 0, 0, 0, 0, 0, 0, 0]
-                });
+                out.extend_from_slice(&features);
                 self.complete(op, &out);
             }
             READ_BUFFER_SIZE => self.complete(op, &[0, 0xfb, 0, 0, 8, 0, 0, 0]),
@@ -399,33 +485,59 @@ impl Controller {
                 if p[0] == 1 { self.emit(LinkEvent::Scan(self.active_scan)); } else { self.emit(LinkEvent::ScanStopped); }
             }
             LE_CREATE_CONNECTION => {
-                if p[4] != 0 || p[5] != 0 || p[6..12] != PEER {
+                if p[4] > 1 || p[5] > 3 {
                     self.status(op, 0x12);
                     return;
                 }
-                self.status(op, if self.connected { 0x0c } else { 0 });
-                if !self.connected { self.connect(true); }
+                let addr_type = p[5];
+                let addr: [u8; 6] = p[6..12].try_into().unwrap();
+                if self.le_links.iter().any(|l| l.addr == addr && l.addr_type == addr_type) {
+                    self.status(op, 0x0c);
+                    return;
+                }
+                if self.le_links.len() >= LE_HANDLE_MAX {
+                    self.status(op, 0x09);
+                    return;
+                }
+                self.status(op, 0);
+                self.connect_le(addr, addr_type, true);
             }
             DISCONNECT => {
-                if !self.connected || word(p) != HANDLE {
+                let handle = word(p);
+                let reason = p[2];
+                if bredr::is_bredr_handle(handle) {
+                    let mut events = VecDeque::new();
+                    let ok = self.bredr.disconnect(handle, reason, true, &mut self.packets, &mut events);
+                    for ev in events {
+                        self.emit(ev);
+                    }
+                    if !ok {
+                        self.status(op, 2);
+                    }
+                    return;
+                }
+                if !self.le_links.iter().any(|l| l.handle == handle) {
                     self.status(op, 2);
                     return;
                 }
                 self.status(op, 0);
-                self.disconnected(p[2]);
+                self.disconnected_le(handle, reason);
             }
             LE_READ_CHANNEL_MAP => self.complete(op, &[0, p[0], p[1], 0xff, 0xff, 0xff, 0xff, 0x1f]),
             LE_READ_REMOTE_FEATURES => {
+                let handle = word(p);
                 self.status(op, 0);
-                self.event(0x3e, &[4, 0, HANDLE as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+                self.event(0x3e, &[4, 0, handle as u8, (handle >> 8) as u8, 0, 0, 0, 0, 0, 0, 0, 0]);
             }
             READ_REMOTE_VERSION => {
+                let handle = word(p);
                 self.status(op, 0);
-                self.event(0x0c, &[0, HANDLE as u8, 0, 8, 0xff, 0xff, 0, 0]);
+                self.event(0x0c, &[0, handle as u8, (handle >> 8) as u8, 8, 0xff, 0xff, 0, 0]);
             }
             LE_CONNECTION_UPDATE => {
+                let handle = word(p);
                 self.status(op, 0);
-                let mut e = vec![3, 0, HANDLE as u8, 0];
+                let mut e = vec![3, 0, handle as u8, (handle >> 8) as u8];
                 e.extend_from_slice(&p[2..4]);
                 e.extend_from_slice(&p[6..10]);
                 self.event(0x3e, &e);
@@ -487,6 +599,10 @@ impl Controller {
                 let status = if p[7] > 1 { 0x12 } else if self.resolving.contains(&entry) { 0 } else { 2 };
                 self.complete(op, &[status]);
             }
+            WRITE_SIMPLE_PAIRING_MODE => {
+                self.bredr.simple_pairing_mode = p[0] != 0;
+                self.complete(op, &[0]);
+            }
             READ_RSSI => self.complete(op, &[0, p[0], p[1], (-35i8) as u8]),
             HOST_COMPLETED_PACKETS => {} // Host Number Of Completed Packets has no completion event.
             SET_EVENT_MASK
@@ -498,7 +614,6 @@ impl Controller {
             | SET_CONTROLLER_TO_HOST_FLOW_CONTROL
             | HOST_BUFFER_SIZE
             | WRITE_INQUIRY_MODE
-            | WRITE_SIMPLE_PAIRING_MODE
             | WRITE_ERRONEOUS_DATA_REPORTING
             | SET_EVENT_MASK_PAGE_2
             | WRITE_LE_HOST_SUPPORT
@@ -526,37 +641,69 @@ impl Controller {
     }
     fn acl(&mut self, packet: &[u8]) {
         let header = word(&packet[1..]);
-        if packet.len() != 5 + word(&packet[3..]) as usize || header & 0xfff != HANDLE || !self.connected {
+        let handle = header & 0xfff;
+        if packet.len() != 5 + word(&packet[3..]) as usize {
             self.emit(LinkEvent::Invalid(LinkError::AclLength));
             return;
         }
         let boundary = (header >> 12) & 3;
+        if bredr::is_bredr_handle(handle) {
+            let peer_busy = self.link.borrow().peer_busy;
+            let mut events = VecDeque::new();
+            let ok = self.bredr.handle_acl(handle, boundary, &packet[5..], peer_busy, &mut self.packets, &mut events);
+            for ev in events {
+                self.emit(ev);
+            }
+            if !ok {
+                self.emit(LinkEvent::Invalid(LinkError::AclLength));
+            }
+            return;
+        }
+        let Some(idx) = self.le_links.iter().position(|l| l.handle == handle) else {
+            self.emit(LinkEvent::Invalid(LinkError::AclLength));
+            return;
+        };
         if boundary == 0 || boundary == 2 {
-            self.fragments.clear();
-        } else if boundary != 1 || self.fragments.is_empty() {
+            self.le_links[idx].fragments.clear();
+        } else if boundary != 1 || self.le_links[idx].fragments.is_empty() {
             self.emit(LinkEvent::Invalid(LinkError::AclContinuation));
             return;
         }
-        self.fragments.extend_from_slice(&packet[5..]);
-        if self.link.borrow().peer_busy { self.withheld = self.withheld.saturating_add(1); } else { self.completed(1); }
-        if self.fragments.len() < 4 { return; }
-        let len = word(&self.fragments) as usize;
-        if len > 517 || self.fragments.len() > len + 4 {
-            self.fragments.clear();
+        self.le_links[idx].fragments.extend_from_slice(&packet[5..]);
+        if self.link.borrow().peer_busy {
+            self.le_links[idx].withheld = self.le_links[idx].withheld.saturating_add(1);
+        } else {
+            self.completed_on(handle, 1);
+        }
+        if self.le_links[idx].fragments.len() < 4 { return; }
+        let len = word(&self.le_links[idx].fragments) as usize;
+        if len > 517 || self.le_links[idx].fragments.len() > len + 4 {
+            self.le_links[idx].fragments.clear();
             self.emit(LinkEvent::Invalid(LinkError::L2capLength));
             return;
         }
-        if self.fragments.len() < len + 4 { return; }
-        let data = std::mem::take(&mut self.fragments);
-        self.emit(LinkEvent::Data(word(&data[2..]), data[4..].to_vec()));
+        if self.le_links[idx].fragments.len() < len + 4 { return; }
+        let data = std::mem::take(&mut self.le_links[idx].fragments);
+        let cid = word(&data[2..]);
+        let pdu = data[4..].to_vec();
+        self.emit(LinkEvent::LeData { handle, cid, pdu: pdu.clone() });
+        if handle == HANDLE {
+            self.emit(LinkEvent::Data(cid, pdu));
+        }
+    }
+    fn has_withheld(&self) -> bool {
+        self.le_links.iter().any(|l| l.withheld > 0) || self.bredr.has_withheld()
     }
 }
 impl HciController for Controller {
     fn send_h4(&mut self, packet: &[u8]) { self.send(packet); }
     fn poll_h4(&mut self) -> Option<Vec<u8>> { self.pop_packet() }
+    fn set_mode(&mut self, mode: u32) { self.mode = mode; }
     fn reset(&mut self) {
+        let devices = std::mem::take(&mut self.bredr.devices);
         *self.link.borrow_mut() = LinkQueues::default();
         *self = Self::new(self.link.clone());
+        self.bredr.devices = devices;
     }
     fn advance_to(&mut self, cycles: u64) {
         self.cycles = cycles;
@@ -564,8 +711,12 @@ impl HciController for Controller {
             let action = self.link.borrow_mut().to_controller.pop_front();
             let Some(action) = action else { break };
             match action {
-                LinkAction::Connect if self.advertising && !self.connected => self.connect(false),
-                LinkAction::Disconnect(reason) if self.connected => self.disconnected(reason),
+                LinkAction::Connect if self.advertising && !self.le_links.iter().any(|l| l.handle == HANDLE) => {
+                    self.connect_le(PEER, 0, false);
+                }
+                LinkAction::Disconnect(reason) if self.le_links.iter().any(|l| l.handle == HANDLE) => {
+                    self.disconnected_le(HANDLE, reason);
+                }
                 LinkAction::Advertisement(data, active) => {
                     let mut e = vec![2, 1, 0, 0];
                     e.extend_from_slice(&PEER);
@@ -578,7 +729,9 @@ impl HciController for Controller {
                         self.event(0x3e, &e);
                     }
                 }
-                LinkAction::Data(cid, pdu) if self.connected => self.l2cap(cid, &pdu),
+                LinkAction::Data(cid, pdu) if self.le_links.iter().any(|l| l.handle == HANDLE) => {
+                    self.l2cap_on(HANDLE, cid, &pdu);
+                }
                 LinkAction::Report { addr, addr_type, data, scan_response, rssi, active } => {
                     // LE Advertising Report (Bluetooth Core 5.4, Vol 4 Part E 7.7.65.2): ADV_SCAN_IND
                     // (0x02, scannable, not connectable: Vol 6 Part B 2.3.1.4), and for an active scan
@@ -594,17 +747,66 @@ impl HciController for Controller {
                         self.event(0x3e, &e);
                     }
                 }
+                LinkAction::ReportConnectable { addr, addr_type, data, scan_response, rssi, active } => {
+                    // LE Advertising Report with ADV_IND (0x00, connectable undirected), plus SCAN_RSP (0x04) when active.
+                    for (kind, payload) in [(0u8, &data), (4u8, &scan_response)] {
+                        if kind == 4 && !active { continue; }
+                        let mut e = vec![2, 1, kind, addr_type];
+                        e.extend_from_slice(&addr);
+                        e.push(payload.len() as u8);
+                        e.extend_from_slice(payload);
+                        e.push(rssi as u8);
+                        self.event(0x3e, &e);
+                    }
+                }
+                LinkAction::LeConnect { addr, addr_type } if self.advertising && self.le_links.len() < LE_HANDLE_MAX => {
+                    self.connect_le(addr, addr_type, false);
+                }
+                LinkAction::LeDisconnect { handle, reason } => {
+                    self.disconnected_le(handle, reason);
+                }
+                LinkAction::LeData { handle, cid, pdu } => {
+                    self.l2cap_on(handle, cid, &pdu);
+                }
+                LinkAction::BredrDeviceAdd(dev) => {
+                    self.bredr.add_device(dev);
+                }
+                LinkAction::BredrDevicesClear => {
+                    self.bredr.clear_devices();
+                }
+                LinkAction::BredrConnectRequest { addr, cod } => {
+                    self.bredr.incoming_connection(addr, cod, &mut self.packets);
+                }
+                LinkAction::BredrDisconnect { handle, reason } => {
+                    let mut events = VecDeque::new();
+                    self.bredr.disconnect(handle, reason, false, &mut self.packets, &mut events);
+                    for ev in events {
+                        self.emit(ev);
+                    }
+                }
+                LinkAction::BredrAcl { handle, cid, pdu } => {
+                    let mut unread = self.link.borrow().guest_unread;
+                    self.bredr.send_acl(handle, cid, &pdu, &mut self.packets, &mut unread);
+                    self.link.borrow_mut().guest_unread = unread;
+                }
                 _ => {}
             }
         }
-        if self.withheld > 0 && !self.link.borrow().peer_busy {
-            let count = std::mem::take(&mut self.withheld);
-            self.completed(count);
+        if self.has_withheld() && !self.link.borrow().peer_busy {
+            let flushed: Vec<(u16, u16)> = self
+                .le_links
+                .iter_mut()
+                .filter_map(|l| (l.withheld > 0).then(|| (l.handle, std::mem::take(&mut l.withheld))))
+                .collect();
+            for (handle, count) in flushed {
+                self.completed_on(handle, count);
+            }
+            self.bredr.flush_withheld(&mut self.packets);
         }
     }
     fn next_deadline(&self) -> Option<u64> {
         let link = self.link.borrow();
-        (!link.to_controller.is_empty() || (self.withheld > 0 && !link.peer_busy)).then_some(self.cycles)
+        (!link.to_controller.is_empty() || (self.has_withheld() && !link.peer_busy)).then_some(self.cycles)
     }
 }
 

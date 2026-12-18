@@ -16,18 +16,20 @@ mod network;
 mod ethernet;
 mod nat;
 mod ble;
+mod bw_board;
 pub use ble::*;
+pub use bw_board::*;
 pub use ethernet::*;
 pub use nat::*;
 mod s3;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-jit"))]
 mod browser_jit;
 use machine::MachineKind;
 pub use network::*;
 pub use s3::*;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-jit"))]
 pub use browser_jit::*;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-jit"))]
 use browser_jit::BrowserJit;
 
 #[cfg(target_arch = "wasm32")]
@@ -50,7 +52,13 @@ pub struct Emu {
     /// the last drained outbox: (1 text | 2 binary, payload), addressed by index from JS
     out: Vec<(u8, Vec<u8>)>,
     ethernet_out: Vec<Vec<u8>>,
+    bt_out: Vec<Vec<u8>>,
     ble_out: String,
+    bw_board: Option<esp_soc::bw_board::BwBoardHandle>,
+    bw_gpio_out: Vec<u8>,
+    bw_rmt_out: Vec<u8>,
+    bw_uart_tx_out: Vec<u8>,
+    bw_spi_out: Vec<u8>,
     /// the host side of the station's NAT queue (`esp32sim_nat_relay`), and the records last taken
     nat: Option<esp_soc::nat::QueueHandle>,
     nat_out: Vec<u8>,
@@ -61,7 +69,7 @@ pub struct Emu {
     booted: bool,
     /// a mask ROM ELF was loaded: a ROM boot without one would run from empty memory and print nothing
     rom_loaded: bool,
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", feature = "wasm-jit"))]
     jit: BrowserJit,
 }
 
@@ -255,9 +263,11 @@ pub unsafe extern "C" fn esp32sim_new(board: *const u8, board_len: usize, flash_
     }
     Box::into_raw(Box::new(Emu {
         m,
-        out: Vec::new(), ethernet_out: Vec::new(), ble_out: String::new(), nat: None, nat_out: Vec::new(), nat_left: Vec::new(), netmon: false,
+        out: Vec::new(), ethernet_out: Vec::new(), bt_out: Vec::new(), ble_out: String::new(),
+        bw_board: None, bw_gpio_out: Vec::new(), bw_rmt_out: Vec::new(), bw_uart_tx_out: Vec::new(), bw_spi_out: Vec::new(),
+        nat: None, nat_out: Vec::new(), nat_left: Vec::new(), netmon: false,
         booted: false, rom_loaded: false,
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", feature = "wasm-jit"))]
         jit: BrowserJit::default(),
     }))
 }
